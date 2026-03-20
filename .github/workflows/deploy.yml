@@ -1,0 +1,262 @@
+name: Deploy — David Zwirner AWS Platform
+
+on:
+  push:
+    branches:
+      - main
+      - 'release/**'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target environment'
+        required: true
+        type: choice
+        options: [staging, prod]
+      rollback_to:
+        description: 'Rollback to task definition revision (leave empty for forward deploy)'
+        required: false
+        type: string
+
+env:
+  AWS_REGION: eu-west-1
+  ECR_REGISTRY: 123456789012.dkr.ecr.eu-west-1.amazonaws.com
+  ECR_REPOSITORY: david-zwirner/app
+  ECS_CLUSTER: david-zwirner-prod
+  ECS_SERVICE: david-zwirner-prod
+  TF_VERSION: "1.7.0"
+
+permissions:
+  id-token: write
+  contents: read
+  packages: read
+
+jobs:
+  # ─── Validation Gate ─────────────────────────────────────────────────────────
+  validate:
+    name: Validate — Terraform + Tests + Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install pytest boto3 moto datadog requests
+
+      - name: Run test suite
+        run: pytest tests/ -v --tb=short --junitxml=test-results.xml
+        env:
+          AWS_DEFAULT_REGION: eu-west-1
+          APP_ENV: test
+
+      - name: Run security scan
+        run: python security/iam_guardrails.py
+
+      - name: Run DR readiness validation
+        run: python cicd/disaster_recovery.py
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform format check
+        run: terraform fmt -check -recursive terraform/
+
+      - name: Terraform init
+        run: |
+          cd terraform/
+          terraform init -backend=false
+
+      - name: Terraform validate
+        run: |
+          cd terraform/
+          terraform validate
+
+      - name: Upload test results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results
+          path: test-results.xml
+
+  # ─── Cost Estimation ─────────────────────────────────────────────────────────
+  cost-estimate:
+    name: Terraform Cost Estimation
+    runs-on: ubuntu-latest
+    needs: validate
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/github-actions-cost-estimator
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform plan
+        run: |
+          cd terraform/
+          terraform init
+          terraform plan -var-file="environments/prod.tfvars" -out=tfplan
+
+      - name: Comment cost estimate on PR
+        uses: actions/github-script@v7
+        if: github.event_name == 'pull_request'
+        with:
+          script: |
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: '## Terraform Cost Estimation\n\nRun `terraform plan` locally to review estimated cost changes before merging.'
+            })
+
+  # ─── Build and Push ──────────────────────────────────────────────────────────
+  build:
+    name: Build and Push Docker Image
+    runs-on: ubuntu-latest
+    needs: validate
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')
+    outputs:
+      image_tag: ${{ steps.meta.outputs.version }}
+      image_uri: ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY }}:${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/github-actions-ecr-push
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY }}
+          tags: |
+            type=sha,prefix=,suffix=,format=short
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ─── Deploy to Staging ───────────────────────────────────────────────────────
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: build
+    environment:
+      name: staging
+      url: https://staging.davidzwirner.com
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/github-actions-ecs-deploy-staging
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy to ECS staging
+        run: |
+          aws ecs update-service \
+            --cluster david-zwirner-staging \
+            --service david-zwirner-staging \
+            --force-new-deployment \
+            --deployment-configuration maximumPercent=200,minimumHealthyPercent=100
+
+          aws ecs wait services-stable \
+            --cluster david-zwirner-staging \
+            --services david-zwirner-staging \
+            --timeout 300
+
+      - name: Run smoke tests against staging
+        run: |
+          python -c "
+          import urllib.request, sys
+          resp = urllib.request.urlopen('https://staging.davidzwirner.com/health', timeout=10)
+          assert resp.status == 200, f'Health check failed: {resp.status}'
+          print('Staging smoke test PASSED')
+          "
+
+  # ─── Deploy to Production ────────────────────────────────────────────────────
+  deploy-prod:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: deploy-staging
+    environment:
+      name: production
+      url: https://www.davidzwirner.com
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/github-actions-ecs-deploy-prod
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy to ECS production
+        run: |
+          aws ecs update-service \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --service ${{ env.ECS_SERVICE }} \
+            --force-new-deployment \
+            --deployment-configuration maximumPercent=200,minimumHealthyPercent=100
+
+          aws ecs wait services-stable \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --services ${{ env.ECS_SERVICE }} \
+            --timeout 300
+
+      - name: Validate production deployment
+        run: |
+          python -c "
+          import urllib.request
+          resp = urllib.request.urlopen('https://www.davidzwirner.com/health', timeout=10)
+          assert resp.status == 200, f'Health check failed: {resp.status}'
+          print('Production health check PASSED')
+          "
+
+      - name: Notify deployment success
+        if: success()
+        run: |
+          echo "Deployment successful — notifying Slack"
+
+      - name: Rollback on failure
+        if: failure()
+        run: |
+          echo "Deployment FAILED — initiating rollback"
+          PREV_TASK_DEF=$(aws ecs describe-services \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --services ${{ env.ECS_SERVICE }} \
+            --query 'services[0].deployments[?status==`PRIMARY`].taskDefinition' \
+            --output text)
+          echo "Current task def: $PREV_TASK_DEF"
+          aws ecs update-service \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --service ${{ env.ECS_SERVICE }} \
+            --task-definition $PREV_TASK_DEF
